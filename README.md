@@ -49,3 +49,13 @@ Every new delivery starts on hold. After the owner confirms receipt, record it u
 ```sh
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
+
+## Operator reference
+
+- Use the same `upload` command for a reviewed UTF-8 report or a ZIP of reviewed UTF-8 members. Read `download_url` and `asset_id` from the receipt. Keep the receipt with the mission evidence.
+- Check `list` for `hold`, `acknowledged_at` and `state`. After the owner confirms receipt, run `acknowledge ID --confirm ID`. To place the file back on hold and clear that confirmation, run `hold ID --confirm ID`.
+- Cleanup requires explicit receipt confirmation and a matching GitHub SHA-256 digest. If an older delivery was recorded without a confirmation timestamp, confirm receipt again. A held or unconfirmed asset cannot be deleted with the CLI.
+- A 401 indicates authentication failure. For 403 or 404, verify the existing secret binding, repository identity, credential access, and asset ID. The client prints a classification and omits the service response body. Download redirects to approved hosts strip authorization, and write redirects are rejected.
+- Opening a GET after a timeout or a gateway 502/503/504 response may be retried once. Writes are never automatically retried. After a network error or a 422 conflict during upload, inspect the delivery with `list`. Re-run the same upload to reuse a verified asset or recover an incomplete release. If GitHub already has an incompatible asset record, ask the operator to inspect that release before retrying.
+- `cleanup --dry-run` shows eligible files. `cleanup --execute` applies the approved policy. Cleanup runs when invoked or on upload after screening. Files do not expire on the server automatically.
+- The Cloud installer embeds the source commit. Check `shahab-artifact --version` and `shahab-artifact --commit`. Use a reviewed commit reachable from `main` for permanent setup and retain the prior reviewed pin for rollback.

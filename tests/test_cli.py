@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import urllib.request
+import urllib.error
 import unittest
 import zipfile
 from pathlib import Path
@@ -73,7 +74,8 @@ class ArtifactCliTests(unittest.TestCase):
                         size=1, sha256="a"*64, created_at=creation.isoformat(),
                         expires_at=(creation+timedelta(days=7)).isoformat(),
                         asset_id=number if bound else None, hold=hold)
-            asset = dict(id=number, name="a.txt", size=1, created_at=creation.isoformat())
+            meta["acknowledged_at"] = (creation+timedelta(minutes=1)).isoformat()
+            asset = dict(id=number, name="a.txt", size=1, digest="sha256:"+"a"*64, created_at=creation.isoformat())
             return dict(id=number, tag_name=f"shahab-artifact/TEST/{delivery_id}",
                         body="<!-- shahab-artifact:v1 "+json.dumps(meta)+" -->",
                         assets=[asset, dict(asset, id=100+number)])
@@ -180,13 +182,31 @@ class ArtifactCliTests(unittest.TestCase):
     def test_error_does_not_echo_signed_url_or_credential(self):
         error = _error_message(403, json.dumps({"message": "blocked https://example.invalid/signed?sig=secret"}).encode())
         self.assertNotIn("example.invalid", error)
-        self.assertIn("URL redacted", error)
+        self.assertEqual(error, "permission or rate limit denied (403)")
 
     def test_redirect_rejects_unknown_host(self):
         handler = SafeRedirect()
-        request = type("Req", (), {"full_url": "https://api.github.com/a", "headers": {"Authorization": "secret"}, "unredirected_hdrs": {}})()
+        request = type("Req", (), {"full_url": "https://api.github.com/a", "get_method": lambda self: "GET", "headers": {"Authorization": "secret"}, "unredirected_hdrs": {}})()
         with self.assertRaisesRegex(ArtifactError, "destination is not an approved"):
             handler.redirect_request(request, io.BytesIO(), 302, "Found", {}, "https://evil.invalid/file")
+
+    def test_write_redirect_is_rejected(self):
+        request = urllib.request.Request("https://uploads.github.com/assets/1", data=b"body")
+        with self.assertRaisesRegex(ArtifactError, "write request"):
+            SafeRedirect().redirect_request(request, io.BytesIO(), 302, "Found", {},
+                                            "https://release-assets.githubusercontent.com/file")
+
+    def test_get_retries_timeout_once_and_write_does_not_retry(self):
+        with patch.dict(os.environ, {"SHAHAB_ARTIFACT_REPO": "owner/repo", "SHAHAB_ARTIFACT_TOKEN": "fixture"}):
+            client = Client()
+        url = "https://api.github.com/repos/owner/repo"
+        with patch.object(client._opener, "open", side_effect=[TimeoutError(), "response"]) as opened, patch("shahab_artifact.cli.time.sleep"):
+            self.assertEqual(client.request("GET", url), "response")
+            self.assertEqual(opened.call_count, 2)
+        with patch.object(client._opener, "open", side_effect=TimeoutError()) as opened:
+            with self.assertRaisesRegex(ArtifactError, "network/timeout"):
+                client.request("POST", url)
+            self.assertEqual(opened.call_count, 1)
 
     def test_cross_host_redirect_strips_authentication(self):
         handler = SafeRedirect()

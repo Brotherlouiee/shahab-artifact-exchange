@@ -13,6 +13,7 @@ import ssl
 import stat
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -64,6 +65,8 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
     max_repeats = MAX_REDIRECTS
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.get_method() not in {"GET", "HEAD"}:
+            raise ArtifactError("redirect rejected for a write request")
         old = urllib.parse.urlsplit(req.full_url)
         new = urllib.parse.urlsplit(newurl)
         host = (new.hostname or "").lower().rstrip(".")
@@ -115,11 +118,9 @@ def _error_message(code: int, body: bytes) -> str:
         429: "rate limited (429)",
     }
     label = labels.get(code, f"GitHub/API error ({code})" if code < 500 else f"GitHub server error ({code})")
-    if code == 403 and detail and "rate limit" in detail.lower():
+    if code == 403 and isinstance(detail, str) and "rate limit" in detail.lower():
         label = "rate limited (403)"
-    detail = re.sub(r"https?://\S+", "[URL redacted]", detail)
-    detail = re.sub(r"(?i)(?:token|authorization|cookie|secret)\s*[:=]\s*\S+", "[credential redacted]", detail)
-    return f"{label}" + (f": {detail[:120]}" if detail else "")
+    return label
 
 
 class Client:
@@ -151,15 +152,22 @@ class Client:
         if headers:
             outgoing.update(headers)
         request = urllib.request.Request(url, data=data, headers=outgoing, method=method)
-        try:
-            response = self._opener.open(request, timeout=30)
-        except urllib.error.HTTPError as exc:
-            body = exc.read(4096)
-            raise ArtifactError(_error_message(exc.code, body)) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            reason = getattr(exc, "reason", exc)
-            raise ArtifactError(f"network/timeout failure ({type(reason).__name__}); no automatic retry was made") from None
-        return response
+        attempts = 2 if method == "GET" else 1
+        for attempt in range(attempts):
+            try:
+                return self._opener.open(request, timeout=30)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    body = exc.read(4096)
+                    retry_after = exc.headers.get("Retry-After")
+                    if attempt + 1 == attempts or exc.code not in {502, 503, 504} or retry_after:
+                        raise ArtifactError(_error_message(exc.code, body)) from None
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                reason = getattr(exc, "reason", exc)
+                if attempt + 1 == attempts or not isinstance(reason, TimeoutError):
+                    raise ArtifactError(f"network/timeout failure ({type(reason).__name__})") from None
+            time.sleep(0.5)
+
 
     def api(self, method: str, path: str, body: dict[str, Any] | None = None):
         if not path.startswith("/") or ".." in path.split("/"):
@@ -393,7 +401,7 @@ def do_upload(client: Client, path: Path, mission: str, public_reviewed: bool = 
         title = f"SHAHAB artifact {mission} {delivery[:8]}"
         body = MARKER + json.dumps(meta, separators=(",", ":")) + " -->"
         release, _ = client.api("POST", f"/repos/{client.repo}/releases", {
-            "tag_name": tag, "name": title, "body": body, "draft": False, "prerelease": False,
+            "tag_name": tag, "name": title, "body": body, "draft": False, "prerelease": False, "make_latest": "false",
         })
     upload_url = f"https://{UPLOAD_HOST}/repos/{client.repo}/releases/{release['id']}/assets?name={urllib.parse.quote(filename)}"
     mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
@@ -488,7 +496,8 @@ def do_list(client: Client) -> list[dict[str, Any]]:
             "delivery_id": meta["delivery_id"], "asset_id": assets[0]["id"] if len(assets) == 1 else meta.get("asset_id"),
             "filename": meta.get("filename"), "size": meta.get("size"), "sha256": meta.get("sha256"),
             "state": "uploaded" if len(assets) == 1 else "incomplete_or_mismatched",
-            "expires_at": meta.get("expires_at"), "hold": bool(meta.get("hold")),
+            "expires_at": meta.get("expires_at"), "hold": meta.get("hold") is not False,
+            "acknowledged_at": meta.get("acknowledged_at"),
             "release_url": release.get("html_url"),
         })
     return items
@@ -561,23 +570,40 @@ def do_delete(client: Client, asset_id: int, confirm: str) -> dict[str, Any]:
         raise ArtifactError("delete requires --confirm to exactly equal the asset ID")
     client.repo_info(require_write=True)
     _, meta, asset = _find_asset(client, asset_id)
-    if meta.get("asset_id") != asset_id or meta.get("hold") is not False:
+    if not _confirmed_asset(meta, asset):
         raise ArtifactError("held or unbound asset cannot be deleted; acknowledge receipt first")
     client.api("DELETE", f"/repos/{client.repo}/releases/assets/{asset_id}")
     return {"deleted_asset_id": asset_id, "delivery_id": meta["delivery_id"], "filename": asset["name"]}
 
 
-def do_acknowledge(client: Client, asset_id: int, confirm: str) -> dict[str, Any]:
+def _confirmed_asset(meta: dict[str, Any], asset: dict[str, Any]) -> bool:
+    if meta.get("hold") is not False or meta.get("asset_id") != asset["id"]:
+        return False
+    if asset.get("digest") != f"sha256:{meta.get('sha256')}":
+        return False
+    try:
+        return _utc(asset["created_at"]) <= _utc(meta["acknowledged_at"]) <= datetime.now(timezone.utc)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def do_acknowledge(client: Client, asset_id: int, confirm: str, *, hold: bool = False) -> dict[str, Any]:
+    command = "hold" if hold else "acknowledge"
     if str(asset_id) != confirm:
-        raise ArtifactError("acknowledge requires --confirm to exactly equal the received asset ID")
+        raise ArtifactError(f"{command} requires --confirm to exactly equal the asset ID")
     client.repo_info(require_write=True)
-    release, meta, _ = _find_asset(client, asset_id)
-    if meta.get("asset_id") != asset_id:
-        raise ArtifactError("asset is not bound to the delivery")
-    if meta.get("hold") is not False:
-        meta["hold"] = False
+    release, meta, asset = _find_asset(client, asset_id)
+    if meta.get("asset_id") != asset_id or asset.get("digest") != f"sha256:{meta['sha256']}":
+        raise ArtifactError("asset is not bound to the delivery with a matching GitHub digest")
+    if hold:
+        meta["hold"] = True
+        meta.pop("acknowledged_at", None)
         _update_marker(client, release, meta)
-    return {"acknowledged_asset_id": asset_id, "expires_at": meta["expires_at"]}
+    elif not _confirmed_asset(meta, asset):
+        meta["hold"] = False
+        meta["acknowledged_at"] = datetime.now(timezone.utc).isoformat()
+        _update_marker(client, release, meta)
+    return {"asset_id": asset_id, "hold": meta["hold"], "expires_at": meta["expires_at"]}
 
 
 def _policy(path) -> dict[str, Any]:
@@ -602,7 +628,7 @@ def do_cleanup(client: Client, policy_path, execute: bool) -> dict[str, Any]:
             continue
         if expired and meta.get("hold") is False and isinstance(meta.get("asset_id"), int):
             asset = _matches_asset(release, meta, meta["asset_id"])
-            if asset and _old_enough(asset, now):
+            if asset and _confirmed_asset(meta, asset) and _old_enough(asset, now):
                 candidates.append((release, meta, asset))
     deleted = []
     if execute:
@@ -612,7 +638,7 @@ def do_cleanup(client: Client, policy_path, execute: bool) -> dict[str, Any]:
             if not marker or marker.get("hold") is not False or marker.get("asset_id") != asset["id"]:
                 continue
             current = _matches_asset(actual, marker, asset["id"])
-            if not current or _utc(marker["expires_at"]) > now or not _old_enough(current, now):
+            if not current or not _confirmed_asset(marker, current) or _utc(marker["expires_at"]) > now or not _old_enough(current, now):
                 continue
             client.api("DELETE", f"/repos/{client.repo}/releases/assets/{asset['id']}")
             deleted.append(asset["id"])
@@ -628,9 +654,17 @@ def _old_enough(asset: dict[str, Any], now: datetime) -> bool:
         return False
 
 
+def _installed_commit() -> str:
+    try:
+        return files("shahab_artifact").joinpath("INSTALL_COMMIT").read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return "unknown (source or pip install)"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="shahab-artifact")
     parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--commit", action="version", version=_installed_commit())
     parser.add_argument("--repo", help="repository owner/name; defaults to SHAHAB_ARTIFACT_REPO")
     sub = parser.add_subparsers(dest="command", required=True)
     upload = sub.add_parser("upload", help="scan and upload one file as a dedicated release")
@@ -649,6 +683,9 @@ def build_parser() -> argparse.ArgumentParser:
     ack = sub.add_parser("acknowledge", help="record owner receipt and release the retention hold")
     ack.add_argument("asset_id", type=int)
     ack.add_argument("--confirm", required=True)
+    hold = sub.add_parser("hold", help="restore the retention hold and clear receipt confirmation")
+    hold.add_argument("asset_id", type=int)
+    hold.add_argument("--confirm", required=True)
     cleanup = sub.add_parser("cleanup", help="inspect or delete expired managed assets")
     mode = cleanup.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
@@ -670,8 +707,8 @@ def main(argv: list[str] | None = None) -> int:
             result = do_verify(client, args.asset_id)
         elif args.command == "delete":
             result = do_delete(client, args.asset_id, args.confirm)
-        elif args.command == "acknowledge":
-            result = do_acknowledge(client, args.asset_id, args.confirm)
+        elif args.command in {"acknowledge", "hold"}:
+            result = do_acknowledge(client, args.asset_id, args.confirm, hold=args.command == "hold")
         else:
             result = do_cleanup(client, POLICY_PATH, args.execute)
         print(json.dumps(result, indent=2, sort_keys=True))
