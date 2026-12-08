@@ -200,15 +200,12 @@ class Client:
 
 
 def _marker(release: dict[str, Any]) -> dict[str, Any] | None:
-    body = release.get("body") or ""
-    start = body.find(MARKER)
-    if start < 0:
-        return None
-    end = body.find(" -->", start)
-    if end < 0:
+    body = release.get("body")
+    suffix = " -->"
+    if not isinstance(body, str) or not body.startswith(MARKER) or not body.endswith(suffix):
         return None
     try:
-        data = json.loads(body[start + len(MARKER):end])
+        data = json.loads(body[len(MARKER):-len(suffix)])
     except json.JSONDecodeError:
         return None
     if not isinstance(data, dict) or data.get("version") != 1 or not data.get("delivery_id"):
@@ -353,6 +350,7 @@ def do_upload(client: Client, path: Path, mission: str, public_reviewed: bool = 
         raise ArtifactError("public upload requires --public-reviewed after reviewing the complete file")
     if not MISSION_RE.fullmatch(mission):
         raise ArtifactError("mission ID must be 1..48 safe ASCII letters, digits, dot, underscore, or hyphen")
+    _inspect_bytes(mission.encode("ascii"), "mission ID")
     filename, payload = _read_screened_file(path)
     size, sha = len(payload), hashlib.sha256(payload).hexdigest()
     policy = _policy(POLICY_PATH)
@@ -412,6 +410,9 @@ def do_upload(client: Client, path: Path, mission: str, public_reviewed: bool = 
     digest = asset.get("digest")
     if digest and digest != f"sha256:{sha}":
         raise ArtifactError("upload returned an unexpected SHA-256")
+    if not digest:
+        with tempfile.TemporaryDirectory(prefix="shahab-artifact-upload-") as temp:
+            _download_verified(client, asset["id"], Path(temp) / "verified.bin")
     _bind_asset(client, release, meta, asset)
     receipt = _make_receipt(client, release, meta, asset)
     receipt["receipt_path"] = str(_save_receipt(receipt))
@@ -569,8 +570,11 @@ def do_delete(client: Client, asset_id: int, confirm: str) -> dict[str, Any]:
     if str(asset_id) != confirm:
         raise ArtifactError("delete requires --confirm to exactly equal the asset ID")
     client.repo_info(require_write=True)
-    _, meta, asset = _find_asset(client, asset_id)
-    if not _confirmed_asset(meta, asset):
+    release, _, _ = _find_asset(client, asset_id)
+    current = client.release(release["id"])
+    meta = _marker(current)
+    asset = _matches_asset(current, meta, asset_id) if meta else None
+    if not asset or not _confirmed_asset(meta, asset):
         raise ArtifactError("held or unbound asset cannot be deleted; acknowledge receipt first")
     client.api("DELETE", f"/repos/{client.repo}/releases/assets/{asset_id}")
     return {"deleted_asset_id": asset_id, "delivery_id": meta["delivery_id"], "filename": asset["name"]}

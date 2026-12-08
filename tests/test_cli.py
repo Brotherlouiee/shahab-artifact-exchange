@@ -19,6 +19,8 @@ from shahab_artifact.cli import (
     _make_receipt,
     _save_receipt,
     do_cleanup,
+    do_delete,
+    MARKER,
     do_upload,
     scan_file,
 )
@@ -133,6 +135,52 @@ class ArtifactCliTests(unittest.TestCase):
         self.assertEqual(_marker(release), meta)
         invalid = {**release, "tag_name": "other/tag", "body": '<!-- shahab-artifact:v1 {"version":2} -->'}
         self.assertIsNone(_marker(invalid))
+
+    def test_marker_requires_a_dedicated_release_body(self):
+        delivery = "00000000-0000-4000-8000-000000000001"
+        meta = dict(version=1, delivery_id=delivery, mission_id="TEST", filename="report --> final.txt",
+                    size=1, sha256="a"*64, created_at="2026-12-08T00:00:00Z",
+                    expires_at="2026-12-15T00:00:00Z")
+        body = MARKER + json.dumps(meta) + " -->"
+        release = {"tag_name": f"shahab-artifact/TEST/{delivery}", "body": body}
+        self.assertEqual(_marker(release), meta)
+        self.assertIsNone(_marker(dict(release, body="Unrelated release\n" + body)))
+
+    def test_secret_in_mission_is_rejected_before_publication(self):
+        client = Mock()
+        client.repo_info.return_value = {"private": False}
+        with self.assertRaisesRegex(ArtifactError, "mission ID") as error:
+            do_upload(client, Path("unused"), "ghp_abcdefghijklmnopqrstuvwxyz123456789", True)
+        self.assertNotIn("abcdefghijklmnopqrstuvwxyz", str(error.exception))
+        client.api.assert_not_called()
+
+    def test_delete_uses_latest_hold(self):
+        client = Mock(repo="owner/repo")
+        release = {"id": 42}
+        client.release.return_value = release
+        with patch("shahab_artifact.cli._find_asset", return_value=(release, {}, {})), patch(
+            "shahab_artifact.cli._marker", return_value={"hold": True}
+        ), patch("shahab_artifact.cli._matches_asset", return_value={"id": 1}):
+            with self.assertRaisesRegex(ArtifactError, "held or unbound"):
+                do_delete(client, 1, "1")
+        client.release.assert_called_once_with(42)
+        client.api.assert_not_called()
+
+    def test_upload_verifies_bytes_before_binding_when_digest_is_missing(self):
+        client = Mock(repo="owner/repo")
+        client.repo_info.return_value = {"private": True}
+        client.api.return_value = ({"id": 42}, {})
+        asset = {"id": 1, "name": "report.txt", "size": 1}
+        client.request.return_value = io.BytesIO(json.dumps(asset).encode())
+        with patch("shahab_artifact.cli._read_screened_file", return_value=("report.txt", b"a")), patch(
+            "shahab_artifact.cli._managed_releases", return_value=[]
+        ), patch("shahab_artifact.cli._download_verified", side_effect=ArtifactError("mismatch")) as download, patch(
+            "shahab_artifact.cli._bind_asset"
+        ) as bind:
+            with self.assertRaisesRegex(ArtifactError, "mismatch"):
+                do_upload(client, Path("report.txt"), "TEST")
+        self.assertEqual(download.call_args.args[1], 1)
+        bind.assert_not_called()
 
     def test_receipt_is_reused_without_overwrite(self):
         receipt = {"delivery_id": "d1", "asset_id": 1, "sha256": "a" * 64}

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shahab-artifact"
-version = "0.2.1"
+version = "0.2.2"
 description = "Verifiable temporary artifact exchange for SHAHAB"
 requires-python = ">=3.11"
 dependencies = []
