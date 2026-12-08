@@ -15,7 +15,12 @@ trap 'rm -rf -- "$stage"; rm -f -- "$output"' EXIT
 mkdir "$stage/app"
 git -C "$source_dir" archive "$commit:src" shahab_artifact | tar -xf - -C "$stage/app"
 printf '%s\n' "$commit" > "$stage/app/shahab_artifact/INSTALL_COMMIT"
-python3 -m zipapp "$stage/app" -m shahab_artifact.cli:main -p '/usr/bin/env python3' -o "$output"
+cat > "$stage/app/__main__.py" <<'PYTHON'
+from shahab_artifact.cli import main
+
+raise SystemExit(main())
+PYTHON
+python3 -m zipapp "$stage/app" -p '/usr/bin/env python3' -o "$output"
 chmod 0755 "$output"
 "$output" --version
 test "$("$output" --commit)" = "$commit"
