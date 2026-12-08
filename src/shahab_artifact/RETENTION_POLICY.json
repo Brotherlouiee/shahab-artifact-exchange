@@ -1,0 +1,7 @@
+{
+  "version": "1.0.0",
+  "approved": true,
+  "approval_ref": "owner approval in conversation, 2026-12-08",
+  "retention_days": 7,
+  "statement": "Temporary SHAHAB artifact assets expire seven days after creation. Only managed assets with valid metadata are eligible for deletion; holds, malformed metadata, and pre-expiry assets are retained."
+}
