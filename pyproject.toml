@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shahab-artifact"
+version = "0.2.0"
+description = "Verifiable temporary artifact exchange for SHAHAB"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+shahab-artifact = "shahab_artifact.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+shahab_artifact = ["RETENTION_POLICY.json"]
